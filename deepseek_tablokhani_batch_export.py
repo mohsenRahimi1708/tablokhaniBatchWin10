@@ -945,4 +945,180 @@ def build_driver(headless: bool = False):
     if headless:
         options.add_argument("--headless=new")
     options.add_argument("--window-size=1600,1000")
-    options.add_argument("
+    options.add_argument("--lang=fa-IR")
+    options.add_argument("--disable-dev-shm-usage")
+    options.add_argument("--disable-gpu")
+    options.add_experimental_option("excludeSwitches", ["enable-automation"])
+    driver = webdriver.Chrome(options=options)
+    driver.set_page_load_timeout(120)
+    return driver
+
+
+def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Manual-login to tablokhani.com and batch-export every sidebar filter "
+        "to Jalali-stamped Excel files."
+    )
+    parser.add_argument(
+        "--filters",
+        default=None,
+        help="Filters to export: 'all', names (substring), indices, or ranges, "
+        "e.g. '1,3,5-7' or 'کد به کد طلایی'. Prompts if omitted.",
+    )
+    parser.add_argument(
+        "--export-dir",
+        type=Path,
+        default=None,
+        help=f"Root export directory (default: {DEFAULT_EXPORT_ROOT}).",
+    )
+    parser.add_argument("--headless", action="store_true", help="Run Chrome headless.")
+    parser.add_argument(
+        "--no-reset",
+        action="store_true",
+        help="Do not turn every filter OFF before the batch starts.",
+    )
+    parser.add_argument(
+        "--keep-open",
+        action="store_true",
+        help="Leave the browser open after the batch (until Enter is pressed).",
+    )
+    parser.add_argument(
+        "--dump",
+        action="store_true",
+        help="Save the stock page HTML into the export folder for debugging.",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    args = parse_args(argv)
+
+    root = args.export_dir or DEFAULT_EXPORT_ROOT
+    folder_stamp = format_jalali(datetime.now(), FOLDER_STAMP_TEMPLATE)
+    folder = root / folder_stamp
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        log(f"Cannot create export folder {folder}: {exc}")
+        return 2
+    log(f"Export folder (Jalali stamp {folder_stamp}): {folder}")
+
+    driver = build_driver(headless=args.headless)
+    results: List[Tuple[str, str, str]] = []
+
+    try:
+        # --- Manual login flow -------------------------------------------------------
+        restore_session(driver)
+
+        if not is_authenticated(driver):
+            if args.headless:
+                log(
+                    "ERROR: No valid session found, and --headless is set. "
+                    "Manual login requires a visible browser window."
+                )
+                return 1
+            log("No valid session found. Starting manual login flow.")
+            clear_session_file()
+            wait_for_manual_login(driver)
+            if not is_authenticated(driver):
+                raise RuntimeError("Still not authenticated after manual login. Aborting.")
+
+        # --- Navigate & proceed ------------------------------------------------------
+        open_stock_page(driver)
+        if not is_authenticated(driver):
+            raise RuntimeError("Lost authentication while navigating to the stock page.")
+
+        select_overview(driver)
+
+        if args.dump:
+            dump_path = folder / f"{folder_stamp}__stock_notification.html"
+            dump_path.write_text(driver.page_source, encoding="utf-8")
+            log(f"Page HTML saved to {dump_path}")
+
+        mapping = discover_toggles(driver)
+        if not mapping:
+            log("No sidebar filters were detected. Saving the whole table once.")
+            log("  Waiting for the table to finish loading...")
+            wait_for_table_ready(driver, timeout=TABLE_TIMEOUT, settle=1.0)
+            frame, strategy = scrape_table(driver)
+            if frame.empty:
+                log("The table was empty; nothing to export.")
+                return 1
+            path = export_frame(
+                frame, folder, "overview", format_jalali(datetime.now(), FILE_STAMP_TEMPLATE)
+            )
+            log(f"Saved {len(frame)} rows -> {path} ({strategy})")
+            return 0
+
+        labels = [label for label, _ in mapping.values()]
+        log(f"Detected {len(labels)} filter(s): " + " | ".join(labels))
+
+        if not args.no_reset:
+            reset_toggles(driver)
+
+        selected = select_filters(labels, args.filters)
+        log(f"Exporting {len(selected)} filter(s).\n")
+
+        for position, label in enumerate(selected, start=1):
+            log(f"[{position}/{len(selected)}] {label}")
+            try:
+                if not set_toggle(driver, label, True):
+                    results.append((label, "toggle failed", ""))
+                    continue
+                time.sleep(POST_TOGGLE_WAIT)
+
+                log("  Waiting for the table to finish loading...")
+                wait_for_table_ready(driver, timeout=TABLE_TIMEOUT, settle=1.0)
+                frame, strategy = scrape_table(driver)
+                if frame.empty:
+                    log("  Table is empty for this filter; skipping the file.")
+                    results.append((label, "empty table", ""))
+                    continue
+
+                stamp = format_jalali(datetime.now(), FILE_STAMP_TEMPLATE)
+                path = export_frame(frame, folder, label, stamp)
+                log(f"  {len(frame)} rows x {frame.shape[1]} cols -> {path.name} ({strategy})")
+                results.append((label, "ok", str(path)))
+            except (StaleElementReferenceException, TimeoutException, WebDriverException) as exc:
+                log(f"  Failed: {exc}")
+                results.append((label, f"error: {exc}".strip(), ""))
+            except Exception as exc:
+                log(f"  Unexpected failure: {exc}")
+                results.append((label, f"error: {exc}", ""))
+            finally:
+                try:
+                    set_toggle(driver, label, False)
+                    time.sleep(0.8)
+                except Exception:
+                    pass
+
+    except KeyboardInterrupt:
+        log("Interrupted by the user.")
+        return 130
+    except Exception as exc:
+        log(f"Fatal: {exc}")
+        return 1
+    finally:
+        if args.keep_open:
+            try:
+                input("Press Enter to close the browser...")
+            except EOFError:
+                pass
+        try:
+            driver.quit()
+        except WebDriverException:
+            pass
+
+    print("\n" + "=" * 78)
+    print(f"Batch finished. Folder (Jalali): {folder}")
+    ok = sum(1 for _, status, _ in results if status == "ok")
+    print(f"Exported {ok}/{len(results)} filter(s).")
+    for label, status, detail in results:
+        marker = "OK " if status == "ok" else "-- "
+        print(f"  {marker}{label}: {status}" + (f" -> {detail}" if detail else ""))
+    print("=" * 78)
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
