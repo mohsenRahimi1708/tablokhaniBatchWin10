@@ -4,12 +4,14 @@ What it does
 ------------
 1. Logs into https://tablokhani.com automatically (email/password) or reuses a saved
    session (``.tablokhani_session.pkl``: cookies + localStorage JWT).
-2. ALWAYS navigates to https://tablokhani.com/stock-notification and switches the view
-   to "نمای کلی" (overview table) with a forced JavaScript click.
-3. Creates a Jalali-timestamped folder, e.g. ``C:\\Tablokhani_Exports\\14050829_143000``.
+2. ALWAYS navigates to https://tablokhani.com/stock-notification and force-clicks the
+   "نمای کلی" (overview) tab with JavaScript before anything else.
+3. Creates a Jalali-timestamped folder, e.g. ``C:\\Tablokhani_Exports\\14050829_143000``
+   (folder stamp is taken once, at start-up).
 4. Turns every sidebar filter OFF, then walks the filters you select, turning each on,
    waiting for the grid to settle, scraping it, saving
-   ``14050829_143000__<filter>.xlsx`` and turning the filter off again.
+   ``14050829_143000__<filter>.xlsx`` (stamp regenerated per filter, at the moment that
+   filter's table finished loading) and turning the filter off again.
 5. Failures on one filter are logged and skipped; the batch continues.
 
 Run
@@ -87,6 +89,9 @@ PAGE_READY_TIMEOUT = 60
 TABLE_TIMEOUT = 45
 TABLE_SETTLE = 2.0  # seconds the row count must stay unchanged before scraping
 POST_TOGGLE_WAIT = 1.5
+POST_RESET_WAIT = 1.5  # settle time after the reset pass and after each verification pass
+RESET_VERIFY_PASSES = 3  # re-read every switch and re-click the ones still ON
+OVERVIEW_TIMEOUT = 25  # "نمای کلی" must be found within this many seconds
 
 # --------------------------------------------------------------------------------------
 # Table extraction payload (React div-grid safe)
@@ -448,15 +453,57 @@ def open_stock_page(driver) -> None:
     time.sleep(1.5)
 
 
-def select_overview(driver) -> None:
+def _find_overview_tab(driver, timeout: int = OVERVIEW_TIMEOUT):
+    """Locate the overview tab by *normalized exact* text.
+
+    The stock page renders two sibling tabs, ``لحظه ای `` (trailing space/ZWNJ) and
+    `` نمای کلی``.  ``normalize_label`` folds ZWNJ and repeated whitespace, so an exact
+    comparison on the normalized text selects the overview tab and never the live one.
+    """
+    xpath = f"//*[contains(normalize-space(.), {_xpath_literal(OVERVIEW_TAB_TEXT)})]"
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            candidates = [el for el in driver.find_elements(By.XPATH, xpath) if el.is_displayed()]
+        except (StaleElementReferenceException, WebDriverException):
+            candidates = []
+        exact = [el for el in candidates if normalize_label(el.text) == OVERVIEW_TAB_TEXT]
+        exact.sort(key=lambda el: len(el.text or ""))
+        for el in exact:
+            target = _clickable_ancestor(el)
+            if target is not None:
+                return target
+        time.sleep(0.4)
+    raise TimeoutException(f"Overview tab {OVERVIEW_TAB_TEXT!r} was not found")
+
+
+def select_overview(driver) -> bool:
+    """Force the "نمای کلی" (overview) view with a JavaScript click.
+
+    This runs unconditionally, before any switch is touched, before scraping and
+    before ``reset_toggles``.  Clicking an already-active tab is harmless.
+
+    Returns True only when the click actually went through; the caller may proceed
+    with the current view when it did not (a warning is logged either way).
+    """
     try:
-        tab = find_clickable_by_text(driver, OVERVIEW_TAB_TEXT, timeout=25)
+        tab = _find_overview_tab(driver, timeout=OVERVIEW_TIMEOUT)
     except TimeoutException:
-        log("Overview tab 'نمای کلی' not found; scraping the current view instead.")
-        return
-    click_js(driver, tab)
+        log(
+            "WARNING: the overview tab 'نمای کلی' was not found within "
+            f"{OVERVIEW_TIMEOUT}s; continuing with the current view."
+        )
+        return False
+
+    try:
+        click_js(driver, tab)
+    except (StaleElementReferenceException, WebDriverException) as exc:
+        log(f"WARNING: forcing the overview view failed ({exc}); continuing with the current view.")
+        return False
+
     time.sleep(2.0)
-    log("Switched to the overview table view.")
+    log("Switched to overview view (نمای کلی).")
+    return True
 
 
 # --------------------------------------------------------------------------------------
@@ -524,7 +571,14 @@ def _label_for_switch(driver, element) -> str:
         except (StaleElementReferenceException, WebDriverException):
             break
 
-        own_y = own_rect.get("y", 0) + own_rect.get("height", 0) / 2
+        own_top = own_rect.get("y", 0)
+        own_left = own_rect.get("x", 0)
+        own_bottom = own_top + own_rect.get("height", 0)
+        own_y = own_top + own_rect.get("height", 0) / 2
+
+        # The sidebar renders the label text to the LEFT of the toggle, so a left-hand
+        # sibling that overlaps the switch vertically wins over a right-hand one.
+        left_best: Optional[Tuple[float, int, str]] = None
         best: Optional[Tuple[float, int, str]] = None
         for sibling in siblings:
             try:
@@ -534,13 +588,21 @@ def _label_for_switch(driver, element) -> str:
                 if not (2 <= len(text) <= 80):
                     continue
                 rect = sibling.rect
-                distance = abs(rect.get("y", 0) + rect.get("height", 0) / 2 - own_y)
+                sib_top = rect.get("y", 0)
+                sib_bottom = sib_top + rect.get("height", 0)
+                distance = abs(sib_top + rect.get("height", 0) / 2 - own_y)
+                is_left = rect.get("x", 0) + rect.get("width", 0) <= own_left + 4
+                overlaps = min(own_bottom, sib_bottom) - max(own_top, sib_top) > 0
             except (StaleElementReferenceException, WebDriverException):
                 continue
             candidate = (distance, -len(text), text)
+            if is_left and overlaps and (left_best is None or candidate < left_best):
+                left_best = candidate
             if best is None or candidate < best:
                 best = candidate
 
+        if left_best is not None:
+            return left_best[2]
         if best is not None:
             return best[2]
         node = parent
@@ -566,11 +628,46 @@ def discover_toggles(driver, timeout: int = 60) -> Dict[str, Tuple[str, object]]
     return mapping
 
 
+def _background_looks_active(element) -> Optional[bool]:
+    """CSS fallback for switches whose data-state/aria state is missing.
+
+    A filled accent colour (the RGB channels differ noticeably) reads as ON; a neutral
+    white/grey/transparent background reads as OFF.  Returns None when the computed
+    background cannot be parsed.
+    """
+    try:
+        raw = (element.value_of_css_property("background-color") or "").strip()
+    except (StaleElementReferenceException, WebDriverException):
+        return None
+
+    match = re.match(r"rgba?\(([^)]+)\)", raw, re.IGNORECASE)
+    if not match:
+        return None
+    parts = [part.strip() for part in match.group(1).split(",")]
+    try:
+        channels = [float(part) for part in parts[:3]]
+        alpha = float(parts[3]) if len(parts) > 3 else 1.0
+    except ValueError:
+        return None
+    if len(channels) < 3:
+        return None
+
+    if alpha <= 0.05:
+        return False
+    spread = max(channels) - min(channels)
+    brightness = sum(channels) / 3
+    return bool(spread >= 30 and brightness < 245)
+
+
 def _switch_is_on(element) -> Optional[bool]:
     try:
         aria = (element.get_attribute("aria-checked") or "").lower()
         if aria in ("true", "false"):
             return aria == "true"
+
+        pressed = (element.get_attribute("aria-pressed") or "").lower()
+        if pressed in ("true", "false"):
+            return pressed == "true"
 
         state = (element.get_attribute("data-state") or "").lower()
         if state in ("checked", "on"):
@@ -588,9 +685,13 @@ def _switch_is_on(element) -> Optional[bool]:
         classes = (element.get_attribute("class") or "").lower()
         if re.search(r"(^|[\s_-])(checked|active|selected|on)([\s_-]|$)", classes):
             return True
+        if re.search(r"(^|[\s_-])(unchecked|inactive|off)([\s_-]|$)", classes):
+            return False
     except (StaleElementReferenceException, WebDriverException):
         return None
-    return None
+
+    # Last resort: the switch's own fill colour.
+    return _background_looks_active(element)
 
 
 def _lookup_toggle(mapping: Dict[str, Tuple[str, object]], label: str):
@@ -640,15 +741,50 @@ def set_toggle(driver, label: str, desired_on: bool, attempts: int = 3) -> bool:
     return False
 
 
-def reset_toggles(driver) -> None:
-    labels = [label for label, _ in discover_toggles(driver).values()]
-    if not labels:
+def reset_toggles(driver) -> int:
+    """Turn every sidebar toggle OFF, then verify and re-click the stragglers.
+
+    Only the right-hand sidebar switches from ``_switch_elements`` are touched: the
+    global chips at the top (فقط نمادهای پرتقاضا, فقط نمادهای پربحث, همه صنایع) are
+    never part of that set.  After the first pass the state is re-read and any switch
+    still reporting ON is clicked again, up to ``RESET_VERIFY_PASSES`` times.
+    """
+    mapping = discover_toggles(driver)
+    if not mapping:
         log("No sidebar filters detected to reset.")
-        return
-    log(f"Resetting {len(labels)} filter(s) to OFF.")
+        return 0
+
+    labels = [label for label, _ in mapping.values()]
+    log(f"Resetting {len(labels)} sidebar filter(s) to OFF.")
     for label in labels:
         set_toggle(driver, label, False)
-    time.sleep(POST_TOGGLE_WAIT)
+    time.sleep(POST_RESET_WAIT)
+
+    for pass_number in range(1, RESET_VERIFY_PASSES + 1):
+        still_on = [
+            label
+            for label, element in discover_toggles(driver, timeout=10).values()
+            if _switch_is_on(element) is True
+        ]
+        if not still_on:
+            break
+        log(
+            f"  Reset verification pass {pass_number}: {len(still_on)} filter(s) still ON; "
+            "switching them off again."
+        )
+        for label in still_on:
+            set_toggle(driver, label, False)
+        time.sleep(POST_RESET_WAIT)
+
+    remaining = [
+        label
+        for label, element in discover_toggles(driver, timeout=10).values()
+        if _switch_is_on(element) is True
+    ]
+    log(f"Reset {len(labels)} sidebar filter(s) to OFF.")
+    if remaining:
+        log("  Warning: still ON after reset: " + ", ".join(remaining))
+    return len(labels)
 
 
 # --------------------------------------------------------------------------------------
@@ -685,8 +821,43 @@ def _build_frame(payload: Optional[dict]) -> pd.DataFrame:
     return pd.DataFrame(normalized, columns=columns)
 
 
+GRID_COUNT_JS = "return document.querySelectorAll('[role=\"row\"],[role=\"gridcell\"]').length;"
+
+
+def wait_for_table_ready(
+    driver, timeout: float = TABLE_TIMEOUT, settle: float = TABLE_SETTLE
+) -> int:
+    """Poll the grid element count until it stays unchanged for ``settle`` seconds.
+
+    Single implementation of the "table finished loading" step: called explicitly before
+    every scrape and reused at the top of :func:`scrape_table`.  Returns the last count.
+    """
+    deadline = time.time() + timeout
+    last: Optional[int] = None
+    stable_since: Optional[float] = None
+    count = 0
+
+    while time.time() < deadline:
+        try:
+            count = int(driver.execute_script(GRID_COUNT_JS) or 0)
+        except (WebDriverException, TypeError, ValueError):
+            count = 0
+
+        if count and count == last:
+            if stable_since is None:
+                stable_since = time.time()
+            elif time.time() - stable_since >= settle:
+                return count
+        else:
+            stable_since = None
+        last = count
+        time.sleep(0.5)
+    return count
+
+
 def scrape_table(driver, timeout: int = TABLE_TIMEOUT) -> Tuple[pd.DataFrame, str]:
     """Wait until the grid stops changing, then extract it."""
+    wait_for_table_ready(driver, timeout=timeout)
     deadline = time.time() + timeout
     best_payload: Optional[dict] = None
     best_rows = 0
@@ -751,9 +922,11 @@ def unique_path(path: Path) -> Path:
 
 
 def export_frame(frame: pd.DataFrame, folder: Path, filter_label: str, stamp: str) -> Path:
-    filename = f"{stamp}__{safe_filename(filter_label, 90)}.xlsx"
+    """Write ``<stamp>__<filter>.xlsx`` where the filter is the ZWNJ-folded sidebar label."""
+    label = normalize_label(filter_label)
+    filename = f"{stamp}__{safe_filename(label, 90)}.xlsx"
     path = unique_path(folder / filename)
-    sheet_name = safe_filename(filter_label, 28) or "table"
+    sheet_name = safe_filename(label, 28) or "table"
     with pd.ExcelWriter(path, engine="openpyxl") as writer:
         frame.to_excel(writer, index=False, sheet_name=sheet_name)
     return path
@@ -879,15 +1052,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parse_args(argv)
 
     root = args.export_dir or DEFAULT_EXPORT_ROOT
-    now = datetime.now()
-    stamp = format_jalali(now, FILE_STAMP_TEMPLATE)
-    folder = root / format_jalali(now, FOLDER_STAMP_TEMPLATE)
+    # The folder stamp is taken once per run; file stamps are taken per filter, at the
+    # moment that filter's table finished loading.
+    folder_stamp = format_jalali(datetime.now(), FOLDER_STAMP_TEMPLATE)
+    folder = root / folder_stamp
     try:
         folder.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
         log(f"Cannot create export folder {folder}: {exc}")
         return 2
-    log(f"Export folder (Jalali stamp {stamp}): {folder}")
+    log(f"Export folder (Jalali stamp {folder_stamp}): {folder}")
 
     driver = build_driver(headless=args.headless)
     results: List[Tuple[str, str, str]] = []  # (filter, status, path/message)
@@ -907,18 +1081,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         select_overview(driver)
 
         if args.dump:
-            dump_path = folder / f"{stamp}__stock_notification.html"
+            dump_path = folder / f"{folder_stamp}__stock_notification.html"
             dump_path.write_text(driver.page_source, encoding="utf-8")
             log(f"Page HTML saved to {dump_path}")
 
         mapping = discover_toggles(driver)
         if not mapping:
             log("No sidebar filters were detected. Saving the whole table once.")
+            log("  Waiting for the table to finish loading...")
+            wait_for_table_ready(driver, timeout=TABLE_TIMEOUT, settle=1.0)
             frame, strategy = scrape_table(driver)
             if frame.empty:
                 log("The table was empty; nothing to export.")
                 return 1
-            path = export_frame(frame, folder, "overview", stamp)
+            path = export_frame(
+                frame, folder, "overview", format_jalali(datetime.now(), FILE_STAMP_TEMPLATE)
+            )
             log(f"Saved {len(frame)} rows -> {path} ({strategy})")
             return 0
 
@@ -939,12 +1117,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     continue
                 time.sleep(POST_TOGGLE_WAIT)
 
+                log("  Waiting for the table to finish loading...")
+                wait_for_table_ready(driver, timeout=TABLE_TIMEOUT, settle=1.0)
                 frame, strategy = scrape_table(driver)
                 if frame.empty:
                     log("  Table is empty for this filter; skipping the file.")
                     results.append((label, "empty table", ""))
                     continue
 
+                # Jalali stamp of the moment this filter's table finished loading.
+                stamp = format_jalali(datetime.now(), FILE_STAMP_TEMPLATE)
                 path = export_frame(frame, folder, label, stamp)
                 log(f"  {len(frame)} rows x {frame.shape[1]} cols -> {path.name} ({strategy})")
                 results.append((label, "ok", str(path)))
