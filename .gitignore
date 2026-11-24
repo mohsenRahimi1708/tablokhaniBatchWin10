@@ -1,0 +1,5 @@
+.venv/
+__pycache__/
+*.pyc
+.tablokhani_session.pkl
+Tablokhani_Exports/
