@@ -1047,6 +1047,7 @@ def build_driver(headless: bool = False):
     options.add_argument("--disable-dev-shm-usage")
     options.add_argument("--disable-gpu")
     options.add_experimental_option("excludeSwitches", ["enable-automation"])
+    options.add_experimental_option("detach", True)
     driver = webdriver.Chrome(options=options)
     driver.set_page_load_timeout(120)
     return driver
@@ -1078,7 +1079,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--keep-open",
         action="store_true",
-        help="Leave the browser open after the batch (until Enter is pressed).",
+        help="Wait for Enter before the script exits; the browser stays open either way.",
     )
     parser.add_argument(
         "--dump",
@@ -1196,13 +1197,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     finally:
         if args.keep_open:
             try:
-                input("Press Enter to close the browser...")
+                input("Press Enter to exit; close the browser manually when finished...")
             except EOFError:
                 pass
-        try:
-            driver.quit()
-        except WebDriverException:
-            pass
 
     # Summary ---------------------------------------------------------------------
     # Goes through log() so the run record in the .log file ends with the same summary.
